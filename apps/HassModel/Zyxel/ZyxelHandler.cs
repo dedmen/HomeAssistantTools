@@ -168,6 +168,11 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
                     {
                         _log.Error($"failed to set {ConnectedEntity} attributes: {ex.Message}");
                     }
+
+                    // The reboot can leave the router's persistent APN config
+                    // out of sync with the switch — re-apply the switch state:
+                    // it is the source of truth in both directions.
+                    await ApplySwitchToRouterAsync("post-reboot").ConfigureAwait(false);
                 };
 
                 // The router may have connected (and state already changed) while
@@ -241,12 +246,13 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
         }
 
         /// <summary>
-        /// Startup: reads the switch's current state from HA and applies it to
-        /// the router. The switch is the source of truth — the router's
-        /// persistent APN config must follow it, not the other way around.
-        /// Skipped when the entity has no real state yet (fresh install).
+        /// Reads the switch's current state from HA and applies it to the
+        /// router (at startup and after every detected router reboot). The
+        /// switch is the source of truth — the router's persistent APN config
+        /// must follow it, not the other way around. Skipped when the entity
+        /// has no real state yet (fresh install).
         /// </summary>
-        private async Task ApplySwitchToRouterAsync()
+        private async Task ApplySwitchToRouterAsync(string context = "startup")
         {
             string? entityState;
             try
@@ -273,13 +279,13 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
                 await _router.WaitForConnectionAsync().ConfigureAwait(false);
                 if (enabled != await _router.ReadApnEnabledAsync().ConfigureAwait(false))
                 {
-                    _log.Info($"startup: applying switch state '{entityState}' to the router");
+                    _log.Info($"{context}: applying switch state '{entityState}' to the router");
                     await _router.SetLteEnabledAsync(enabled).ConfigureAwait(false);
                 }
             }
             catch (Exception ex)
             {
-                _log.Error($"startup: applying switch state to the router failed: {ex.Message}");
+                _log.Error($"{context}: applying switch state to the router failed: {ex.Message}");
             }
         }
     }
