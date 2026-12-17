@@ -175,6 +175,20 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
                     await ApplySwitchToRouterAsync("post-reboot").ConfigureAwait(false);
                 };
 
+                _router.ApnForcedOn += async (_, _) =>
+                {
+                    try
+                    {
+                        // The watchdog forced the APN on during an outage —
+                        // the switch is the source of truth, so show "on".
+                        await _entityManager.SetStateAsync(EnabledEntity, "on").ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.Error($"failed to set {EnabledEntity} after watchdog force-enable: {ex.Message}");
+                    }
+                };
+
                 // The router may have connected (and state already changed) while
                 // the entities were being created — re-seed from current values.
                 await SeedStatesAsync().ConfigureAwait(false);

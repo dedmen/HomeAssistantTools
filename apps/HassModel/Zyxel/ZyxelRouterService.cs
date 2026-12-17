@@ -52,6 +52,7 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
         private DataStateMonitor? _dataState;
         private ApnBackoff? _backoff;
         private KickMonitor? _kick;
+        private ConnectivityWatchdog? _watchdog;
         private Task? _kickReader;
         private Task? _execution;
         private bool _modemHangOpen;
@@ -97,10 +98,29 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
         /// <summary>Raised exactly once per drop→reconnect that proves a router reboot.</summary>
         public event EventHandler<RouterRebootEventArgs>? RouterRebooted;
 
+        /// <summary>Raised when the connectivity watchdog force-enabled the
+        /// APN during an outage — the HA switch must follow to "on".</summary>
+        public event EventHandler? ApnForcedOn;
+
         // ----------------------------------------------------------- hosted service
 
         public Task StartAsync(CancellationToken cancellationToken)
         {
+            // The watchdog runs independently of the router connection: the
+            // ping checks work while the shell is down, and escalation waits
+            // for a live shell itself.
+            if (_cfg.GetValue("Zyxel:WatchdogEnabled", true))
+            {
+                _watchdog = new ConnectivityWatchdog(
+                    this,
+                    ParseDuration("Zyxel:WatchdogPingInterval", TimeSpan.FromMinutes(10)),
+                    ParseDuration("Zyxel:WatchdogEscalateAfter", TimeSpan.FromHours(8)),
+                    ParseDuration("Zyxel:WatchdogRetryDelay", TimeSpan.FromSeconds(60)),
+                    ParseWatchdogTargets(),
+                    _log);
+                _watchdog.Start(_lifetime.Token);
+            }
+
             _execution = Task.Run(() => ExecuteAsync(_lifetime.Token));
             return Task.CompletedTask;
         }
@@ -170,6 +190,24 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
                     Log($"reboot: APN enabled = {_lteEnabled}");
                 }
                 catch (Exception ex) { _log.Error($"reboot: APN state read failed: {ex.Message}"); }
+                try
+                {
+                    // One-shot post-reboot evidence (next unexpected reboot):
+                    // an ACS/TR-069-driven reboot writes /xdata/Tr69CheckFile.log
+                    // (persistent flash); the /var/log tails show whether the
+                    // pre-reboot logs survived the reboot (tmpfs wiped ⇒ fresh
+                    // boot lines; survived ⇒ the old last lines are the cause
+                    // of death).
+                    CommandResult ev = await shell.RunAsync(
+                        "ls -l /xdata/Tr69CheckFile.log 2>/dev/null; " +
+                        "tail -n 3 /var/log/mmm.log 2>/dev/null; " +
+                        "tail -n 3 /var/log/cm.log 2>/dev/null; " +
+                        "tail -n 2 /var/log/log 2>/dev/null",
+                        TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false);
+                    foreach (string line in (ev.Output ?? "").Split('\n').Where(l => l.Trim().Length > 0))
+                        Log($"reboot evidence: {line.Trim()}");
+                }
+                catch (Exception ex) { _log.Error($"reboot: evidence read failed: {ex.Message}"); }
                 RouterRebooted?.Invoke(this, e);
             };
 
@@ -441,6 +479,38 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
             CommandResult r = await ConnectedShell()
                 .RunAsync("cfg cellwan_mapn get", TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
             return Regex.IsMatch(r.Output ?? "", @"1\s*Enabled");
+        }
+
+        /// <summary>
+        /// Watchdog step 1: force the APN on — <c>AP_Enable 1</c> plus GoOn
+        /// even when the cached state already says "enabled", so a stuck hold
+        /// or a drifted config is cleared too — then raise
+        /// <see cref="ApnForcedOn"/> so the HA switch follows. Serialized
+        /// with the switch path.
+        /// </summary>
+        public async Task ForceApnOnAsync(CancellationToken ct = default)
+        {
+            var shell = ConnectedShell();
+            await _switchGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                CommandResult r = await shell.RunAsync(
+                    "cfg cellwan_mapn edit --Index 1 --AP_Enable 1", TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+                if (!r.Output.Contains("Command Successful", StringComparison.Ordinal))
+                    _log.Warning($"force APN on: unexpected reply: {FirstLine(r.Output)}");
+
+                // GoOn on a box that is NOT held is a verified no-op.
+                if (_backoff is { } backoff)
+                    await backoff.ReleaseAsync("watchdog force-enable", ct).ConfigureAwait(false);
+
+                _lteEnabled = true;
+                Log("APN force-enabled (AP_Enable 1 + GoOn, regardless of previous state)");
+                ApnForcedOn?.Invoke(this, EventArgs.Empty);
+            }
+            finally
+            {
+                _switchGate.Release();
+            }
         }
 
         // ------------------------------------------------------------- apn reconnect
@@ -799,6 +869,13 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
             if (string.IsNullOrWhiteSpace(text))
                 return fallback;
             return TryParseDuration(text, out TimeSpan value) ? value : fallback;
+        }
+
+        private IReadOnlyList<string> ParseWatchdogTargets()
+        {
+            string[] targets = (_cfg["Zyxel:WatchdogPingTargets"] ?? "1.1.1.1,8.8.8.8")
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            return targets.Length > 0 ? targets : new[] { "1.1.1.1" };
         }
 
         private static bool TryParseDuration(string text, out TimeSpan value)
