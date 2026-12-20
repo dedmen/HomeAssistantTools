@@ -35,8 +35,25 @@ namespace KPNAPIPoll
 
         private string authHeader = "";
         private string csrfSessionKey = "";
+        // Serializes login/refresh: a 401 from the 10-minute usage poll and a
+        // 5-minute login retry can otherwise race on the same single-use
+        // refresh token, which kills the token chain.
+        private readonly System.Threading.SemaphoreSlim _loginGate = new(1, 1);
 
         public async Task DoLoginAsync()
+        {
+            await _loginGate.WaitAsync();
+            try
+            {
+                await DoLoginCoreAsync();
+            }
+            finally
+            {
+                _loginGate.Release();
+            }
+        }
+
+        private async Task DoLoginCoreAsync()
         {
             if (File.Exists(AppTokenCacheFile))
             {
@@ -69,8 +86,15 @@ namespace KPNAPIPoll
                     Log($"Ex {ex.Status}");
                     if (ex.Status == WebExceptionStatus.NameResolutionFailure)
                         goto Retry;
+
+                    // Transient failure (5xx, timeout, network): the refresh
+                    // token may still be good. Do NOT start a full login now —
+                    // that needs a 2FA SMS and can revoke the stored token.
+                    // Leave the cache alone; the next poll retries the refresh.
+                    Log("token refresh temporarily failed — keeping the stored token and retrying on the next poll");
+                    return;
                 }
-                
+
 
                 // Refresh failed, need to do full flow
             }
@@ -381,8 +405,8 @@ namespace KPNAPIPoll
 
         /// <summary>
         /// Reads the KPN 2FA code from the router's SMS inbox (format:
-        /// "Beste klant, voor verificatie in 2 stappen is je code 71354.").
-        /// The most recent "is je code NNNNN" SMS is used when it is at most
+        /// "Je verificatiecode is 05022." / older "is je code 71354").
+        /// The most recent matching SMS is used when it is at most
         /// 30 s old, otherwise new inbox messages are polled for up to 30 s.
         /// Returns null when nothing fresh arrives — the caller fails the
         /// login.
@@ -603,7 +627,11 @@ namespace KPNAPIPoll
                         {
                             expiry = DateTime.Now.AddSeconds(expiresSeconds),
                             accessToken = (string)res.access_token,
-                            refreshToken = (string)res.refresh_token,
+                            // KPN rotates the refresh token on refresh; keep the
+                            // current one when a response does not include a new one.
+                            refreshToken = string.IsNullOrEmpty(res.refresh_token)
+                                ? refreshToken
+                                : (string)res.refresh_token,
                             csrfSessionKey = csrfSessionKey,
                             mijnSessionId = cookies.GetCookies(new Uri("https://api.kpn.com/"))["sessionid"]
                         }));
@@ -628,8 +656,25 @@ namespace KPNAPIPoll
                 authHeader = "";
                 csrfSessionKey = "";
 
+                // 400/401 means the refresh token itself was rejected → full
+                // login (2FA) is needed. Anything else (5xx, timeout, 429,
+                // network) is transient: rethrow so the caller keeps the token
+                // and retries later instead of burning it on a full login.
+                if (IsTransientRefreshFailure(exception))
+                    throw;
+
                 return false;
             }
+        }
+
+        private static bool IsTransientRefreshFailure(WebException ex)
+        {
+            if (ex.Response is HttpWebResponse resp)
+            {
+                int code = (int)resp.StatusCode;
+                return code != 400 && code != 401;
+            }
+            return true;
         }
 
 

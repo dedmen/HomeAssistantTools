@@ -39,9 +39,10 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
         private static readonly Regex KickSignature = new(
             @"MIPC_DATA_GET_CALL_REQ FAIL|Reset APN\d*'s PDN info", RegexOptions.Compiled);
 
-        // KPN 2FA SMS format: "Beste klant, voor verificatie in 2 stappen is je code 71354."
+        // KPN 2FA SMS formats: "Je verificatiecode is 05022." (current) and
+        // "voor verificatie in 2 stappen is je code 71354." (older).
         private static readonly Regex TwoFactorCodeRx = new(
-            @"is je code\s*(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            @"(?:verificatiecode is|is je code)\s*(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private readonly IConfiguration _cfg;
         private readonly CancellationTokenSource _lifetime = new();
@@ -644,8 +645,10 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
         /// </summary>
         /// <remarks>
         /// Finds the most recent <i>received</i> SMS matching
-        /// <c>is je code \d+</c> (KPN format: "Beste klant, voor verificatie in
-        /// 2 stappen is je code 71354."). When that message is no older than
+        /// <c>verificatiecode is \d+</c> / <c>is je code \d+</c> (KPN format:
+        /// "Je verificatiecode is 05022." — the code sits in the last segment
+        /// of a multipart SMS, and every stored segment is checked). When that
+        /// message is no older than
         /// <paramref name="maxAge"/> it is used immediately; otherwise new inbox
         /// messages are polled (every 3 s) for up to <paramref name="timeout"/>.
         /// Returns <c>null</c> when no fresh code arrived in time — the caller
@@ -701,6 +704,7 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
                         recent = await sms.GetStoredAsync(30, includeSent: false, linked.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    catch (OperationCanceledException) { break; }   // wait elapsed mid-read
                     catch (Exception ex)
                     {
                         _log.Error($"2FA inbox poll failed: {ex.Message}");
@@ -721,6 +725,10 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (OperationCanceledException)
+            {
+                // linked timeout elapsed during the poll delay — fall through to "no SMS"
+            }
 
             _log.Warning($"no 2FA SMS within {timeout.TotalSeconds:F0}s — login will fail");
             return null;
