@@ -27,6 +27,7 @@ namespace HomeAssistantNetDaemon.apps.HassModel.KPN
         private readonly PrefixedLog _log;
         private KPNRequester _kr;
         private KPNRequester.ProductEntry _productEntry;
+        private int _loginFailures;
 
         public KPNAPIPoll(IHaContext ha, IMqttEntityManager entityManager, INetDaemonScheduler scheduler, IConfiguration cfg, ZyxelRouterService zyxel, ILogger<KPNAPIPoll> logger)
         {
@@ -34,7 +35,7 @@ namespace HomeAssistantNetDaemon.apps.HassModel.KPN
             _entityManager = entityManager;
             _scheduler = scheduler;
             _log = new PrefixedLog("[KPN]", logger);
-            _kr = new KPNRequester(cfg, zyxel, logger);
+            _kr = new KPNRequester(cfg, zyxel, logger, ha);
             Task.Run(InitLoginAsync);
         }
 
@@ -49,21 +50,17 @@ namespace HomeAssistantNetDaemon.apps.HassModel.KPN
             catch (System.Net.WebException ex) // Resource temporarily unavailable
             {
                 _log.Warning(ex.Message);
-                //Thread.Sleep(30000);
-
-                // try again
-                _scheduler.RunIn(TimeSpan.FromMinutes(5), () => _ = InitLoginAsync());
+                ScheduleLoginRetry(ex);
                 return;
             }
             catch (System.InvalidOperationException ex) // 2FA code not received
             {
                 _log.Error(ex.Message);
-
-                // try again
-                _scheduler.RunIn(TimeSpan.FromMinutes(5), () => _ = InitLoginAsync());
+                ScheduleLoginRetry(null);
                 return;
             }
 
+            _loginFailures = 0;
             await InitProductEntryAsync();
             _scheduler.RunEvery(TimeSpan.FromMinutes(10), () =>
             {
@@ -77,6 +74,27 @@ namespace HomeAssistantNetDaemon.apps.HassModel.KPN
             });
         }
 
+        // Every failed login costs a fresh 2FA SMS, and constant retries can
+        // get the login endpoint rate-limited (429). Back off exponentially
+        // instead of hammering.
+        private void ScheduleLoginRetry(System.Net.WebException? ex)
+        {
+            _loginFailures++;
+            int minutes = _loginFailures switch
+            {
+                1 => 5,
+                2 => 15,
+                3 => 30,
+                _ => 60
+            };
+            if (ex?.Response is System.Net.HttpWebResponse resp &&
+                resp.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+                minutes = Math.Max(minutes, 30);
+
+            _log.Warning($"login retry in {minutes} min (consecutive failures: {_loginFailures})");
+            _scheduler.RunIn(TimeSpan.FromMinutes(minutes), () => _ = InitLoginAsync());
+        }
+
         private async Task InitProductEntryAsync()
         {
             try
@@ -87,7 +105,6 @@ namespace HomeAssistantNetDaemon.apps.HassModel.KPN
             catch (System.InvalidOperationException ex)
             {
                 _log.Warning(ex.Message);
-                //Thread.Sleep(30000);
 
                 if (ex is System.Net.WebException webEx)
                 {

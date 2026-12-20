@@ -651,6 +651,8 @@ namespace HomeAssistantNetDaemon.apps.HassModel.Zyxel
         /// message is no older than
         /// <paramref name="maxAge"/> it is used immediately; otherwise new inbox
         /// messages are polled (every 3 s) for up to <paramref name="timeout"/>.
+        /// Multipart segments can land minutes apart on this router, so callers
+        /// pass the full KPN challenge window rather than a short timeout.
         /// Returns <c>null</c> when no fresh code arrived in time — the caller
         /// must fail the login.
         /// </remarks>

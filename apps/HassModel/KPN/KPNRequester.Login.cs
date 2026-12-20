@@ -118,6 +118,7 @@ namespace KPNAPIPoll
         struct DynResChallengeId
         {
             public string challenge_id { get; set; }
+            public int timeout_seconds { get; set; }
         }
 
         public async Task<string> GetLoginTokenAsync(bool force = false)
@@ -157,6 +158,7 @@ namespace KPNAPIPoll
 
             string csrfSessionKey = "";
             string mfaChallengeID = null;
+            int mfaChallengeTimeoutSeconds = 600;
 
             {
                 var request = WebRequest.Create(cigateway_login) as HttpWebRequest;
@@ -206,6 +208,7 @@ namespace KPNAPIPoll
                     {
                         var res = JsonSerializer.Deserialize<DynResChallengeId>(result);
                         mfaChallengeID = res.challenge_id;
+                        mfaChallengeTimeoutSeconds = res.timeout_seconds;
                     }
                 }
             }
@@ -264,15 +267,24 @@ namespace KPNAPIPoll
                         }
                     }
 
-                    // Read the code from the router's SMS inbox. KPN sent it to
-                    // the number behind the router when the challenge was init'ed
-                    // above. Uses the most recent "is je code NNNNN" SMS when it
-                    // is at most 30s old, otherwise waits up to 30s for a new
-                    // one. When nothing fresh arrives the login is failed.
-                    string? challengeResponseCode = await GetTwoFactorCodeFromSmsAsync();
+                    // Wait for the code over the whole challenge window, from
+                    // two sources at once: the router's SMS inbox (multipart
+                    // delivery there is staggered — segments can land minutes
+                    // apart — so a short wait misses them) and the manual HA
+                    // helper a human fills from the phone. First hit wins.
+                    int codeWindow = mfaChallengeTimeoutSeconds > 0 ? mfaChallengeTimeoutSeconds : 600;
+                    using var codeWait = new System.Threading.CancellationTokenSource();
+                    Task<string?> inboxWait = _zyxel is not null
+                        ? GetTwoFactorCodeFromSmsAsync(TimeSpan.FromSeconds(codeWindow), codeWait.Token)
+                        : Task.FromResult<string?>(null);
+                    Task<string?> manualWait = GetManualCodeFromHaAsync(codeWindow, codeWait.Token);
+                    Task<string?> first = await Task.WhenAny(inboxWait, manualWait);
+                    codeWait.Cancel();
+                    string? challengeResponseCode = first.Result;
+                    await Task.WhenAll(inboxWait, manualWait);   // observe the loser; cancel => null
                     if (challengeResponseCode is null)
                         throw new InvalidOperationException(
-                            "2FA: no fresh code SMS in the router inbox — login failed");
+                            $"2FA: no code from the router inbox or {ManualCodeEntity} — login failed");
 
                     // POST https://api.kpn.com/cigateway/v2/login-challenge/sms/validate
                     // {"challenge_id":"1c90e7bb-9165-406e-9c4b-08951ac50ddf","challenge_request":"82f80bde-71c0-4188-ba5d-cf130746f1b1","challenge_response":"48518","remember_device":true}
@@ -408,10 +420,10 @@ namespace KPNAPIPoll
         /// "Je verificatiecode is 05022." / older "is je code 71354").
         /// The most recent matching SMS is used when it is at most
         /// 30 s old, otherwise new inbox messages are polled for up to 30 s.
-        /// Returns null when nothing fresh arrives — the caller fails the
-        /// login.
+        /// Returns null when nothing fresh arrives — the caller then falls
+        /// back to the manual HA helper.
         /// </summary>
-        private async Task<string?> GetTwoFactorCodeFromSmsAsync()
+        private async Task<string?> GetTwoFactorCodeFromSmsAsync(TimeSpan timeout, System.Threading.CancellationToken ct)
         {
             if (_zyxel is null)
             {
@@ -423,13 +435,69 @@ namespace KPNAPIPoll
             {
                 return await _zyxel.WaitForSmsCodeAsync(
                     maxAge: TimeSpan.FromSeconds(30),
-                    timeout: TimeSpan.FromSeconds(30));
+                    timeout: timeout,
+                    ct: ct);
             }
+            catch (System.OperationCanceledException) { return null; }
             catch (Exception ex)
             {
                 Log($"2FA SMS read failed: {ex.Message}");
                 return null;
             }
+        }
+
+        // The 2FA code SMS reaches the phone reliably but only its first part
+        // reaches the router's SIM, so a human pastes the code from the phone
+        // into this helper while the challenge window is open.
+        private const string ManualCodeEntity = "input_text.kpn_2fa_code";
+
+        /// <summary>
+        /// Waits up to <paramref name="challengeSeconds"/> (the KPN challenge
+        /// window) for a code typed into <c>input_text.kpn_2fa_code</c>, polling
+        /// every 2 s; runs in parallel with the router-inbox wait and is
+        /// cancelled once that one wins. The helper is emptied at the start of
+        /// the wait and again once consumed, so a code belonging to another
+        /// challenge can neither leak in nor out. Returns null when nothing
+        /// is entered or the wait was cancelled.
+        /// </summary>
+        private async Task<string?> GetManualCodeFromHaAsync(int challengeSeconds, System.Threading.CancellationToken ct)
+        {
+            if (_ha is null)
+            {
+                Log("no HA context — cannot wait for a manual 2FA code");
+                return null;
+            }
+
+            int window = challengeSeconds > 0 ? challengeSeconds : 600;
+            // Empty the helper first: codes are per challenge, so anything
+            // still in the box (cancelled wait, HA restart) would win the
+            // race below with a dead code.
+            _ha.CallService("input_text", "set_value", data: new { entity_id = ManualCodeEntity, value = "" });
+            _ha.CallService("notify", "persistent_notification", data: new
+            {
+                title = "KPN 2FA",
+                message = $"KPN login is waiting for a 2FA code — if it does not arrive on its own, paste it into {ManualCodeEntity} (within {window / 60} min)."
+            });
+
+            var deadline = DateTime.UtcNow.AddSeconds(window);
+            try
+            {
+                while (DateTime.UtcNow < deadline)
+                {
+                    string? value = _ha.GetState(ManualCodeEntity)?.State?.Trim();
+                    if (!string.IsNullOrEmpty(value))
+                    {
+                        _ha.CallService("input_text", "set_value", data: new { entity_id = ManualCodeEntity, value = "" });
+                        Log($"2FA code {value} taken from {ManualCodeEntity}");
+                        return value;
+                    }
+                    await Task.Delay(TimeSpan.FromSeconds(2), ct);
+                }
+            }
+            catch (System.OperationCanceledException) { return null; }
+
+            Log($"2FA: no code entered in {ManualCodeEntity} within {window}s");
+            return null;
         }
 
         struct DynResNewAppToken

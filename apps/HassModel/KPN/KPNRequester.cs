@@ -15,6 +15,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using static System.Runtime.InteropServices.JavaScript.JSType;
 using HomeAssistantNetDaemon.apps;
 using HomeAssistantNetDaemon.apps.HassModel.Zyxel;
+using NetDaemon.HassModel;
 
 namespace KPNAPIPoll
 {
@@ -31,12 +32,14 @@ namespace KPNAPIPoll
         private CookieContainer cookies = new CookieContainer();
         private readonly IConfiguration _cfg;
         private readonly ZyxelRouterService? _zyxel;
+        private readonly IHaContext? _ha;
         private readonly PrefixedLog _log;
 
-        public KPNRequester(IConfiguration cfg, ZyxelRouterService? zyxel = null, ILogger? logger = null)
+        public KPNRequester(IConfiguration cfg, ZyxelRouterService? zyxel = null, ILogger? logger = null, IHaContext? ha = null)
         {
             _cfg = cfg;
             _zyxel = zyxel;
+            _ha = ha;
             _log = new PrefixedLog("[KPN]", logger ?? NullLogger.Instance);
             // Base cookies that are always present
             cookies.Add(new Cookie("mijnkpnapp", "1", "/", domain: "kpn.com"));
@@ -117,10 +120,23 @@ namespace KPNAPIPoll
                             exception.Status == WebExceptionStatus.ProtocolError &&
                             ((System.Net.HttpWebResponse)exception.Response).StatusCode == HttpStatusCode.Unauthorized)
                         {
-                            // Sync context (struct method): block on the login,
-                            // which may include a 2FA SMS wait of up to ~30s.
-                            requester.DoLoginAsync().GetAwaiter().GetResult();
-                            return GetUsage(requester, false);
+                            // Sync context (struct method): kick the login off in
+                            // the background — with the manual 2FA fallback it can
+                            // wait up to the challenge window, which must not block
+                            // the scheduler. The next usage poll picks up the fresh
+                            // token; failures get logged by the background task.
+                            _ = Task.Run(async () =>
+                            {
+                                try
+                                {
+                                    await requester.DoLoginAsync();
+                                }
+                                catch (Exception ex)
+                                {
+                                    requester._log.Error($"background re-login failed: {ex.Message}");
+                                }
+                            });
+                            throw;
                         }
                         else
                             throw;
